@@ -48,6 +48,16 @@ function buildClientBootstrapScript(nonceAttr) {
     try { window.Hisense_AddInsecureDomain("*"); } catch (e) {}
   }
 
+  // Kabuki can read this preference during initialization, before the userscript runs.
+  try {
+    var config = JSON.parse(localStorage.getItem("ytaf-configuration"));
+    var mode = config && config.forcePreviews;
+    if (mode === "force_on" || mode === "force_off") {
+      localStorage.setItem("yt.leanback.default::inline-playback-enabled",
+        JSON.stringify({ data: mode === "force_on" }));
+    }
+  } catch (e) {}
+
   var smartTvUA = ${JSON.stringify(SMART_TV_USER_AGENT)};
   try {
     Object.defineProperty(navigator, "userAgent", {
@@ -404,6 +414,43 @@ function resolveUpstreamUrl(reqUrl) {
   return { targetUrl, isTvHtmlEntry: false };
 }
 
+function isPreviewBrowse(body) {
+  const { browseId, continuation, params } = body;
+  return browseId === 'FEwhat_to_watch' || browseId === 'FEsubscriptions' ||
+    (browseId === 'default' && !params) ||
+    (typeof browseId === 'string' && /^UC[A-Za-z0-9_-]{22}$/.test(browseId)) ||
+    (!browseId && typeof continuation === 'string' && continuation.length > 0);
+}
+
+// Tile surfaces can render the native preview. Playlist lists cannot contain
+// the player on the focused row, so remove their preview commands altogether.
+function constrainInlinePreviews(json, playlistRequest) {
+  const root = JSON.parse(json);
+  const pending = [[root, playlistRequest]];
+  let changed = false;
+  while (pending.length) {
+    const [value, playlist] = pending.pop();
+    if (!value || typeof value !== 'object') continue;
+    const command = value.startInlinePlaybackCommand;
+    if (command && typeof command === 'object') {
+      if (playlist) {
+        delete value.startInlinePlaybackCommand;
+        changed = true;
+      } else if ('autotransitionDelayMs' in command || command.forceSeamlessAutotransition === true) {
+        delete command.autotransitionDelayMs;
+        command.forceSeamlessAutotransition = false;
+        changed = true;
+      }
+    }
+    for (const [key, child] of Object.entries(value)) {
+      if (child && typeof child === 'object') {
+        pending.push([child, playlist || key === 'playlistVideoListRenderer' || key === 'playlistVideoListContinuation']);
+      }
+    }
+  }
+  return changed ? JSON.stringify(root) : null;
+}
+
 /**
  * Handler principal compatible Vercel Serverless Function et serveur HTTP Node.js
  */
@@ -510,6 +557,27 @@ export default async function handleProxyRequest(req, res) {
 
   try {
     let body = await readRequestBody(req);
+
+    const isYouTube = targetUrl.origin === YT_ORIGIN;
+    const isBrowse = isYouTube && targetUrl.pathname === '/youtubei/v1/browse';
+    const isSearch = isYouTube && targetUrl.pathname === '/youtubei/v1/search';
+    let playlistRequest = false;
+    if ((isBrowse || isSearch) && req.method === 'POST' && body) {
+      try {
+        const feed = JSON.parse(body.toString('utf8'));
+        const client = feed.context?.client;
+        playlistRequest = isBrowse && typeof feed.browseId === 'string' &&
+          (feed.browseId.startsWith('VL') || feed.browseId === 'FEwatch_later');
+        if ((isSearch || isPreviewBrowse(feed)) && client?.clientName === 'TVHTML5') {
+          // These two fields opt native TV feeds into YouTube's inline commands.
+          client.deviceMake = 'LG';
+          client.chipset = 'o18';
+          body = Buffer.from(JSON.stringify(feed), 'utf8');
+        }
+      } catch {
+        // Preserve an unrecognized payload.
+      }
+    }
 
     // Normalisation du payload /youtubei/v1/player et /youtubei/v1/next pour éviter CONTENT_CHECK_REQUIRED ("demandée en dehors de l'application YouTube")
     if (
@@ -750,7 +818,21 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const arrayBuffer = await upstreamRes.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
+    let buf = Buffer.from(arrayBuffer);
+    if (upstreamRes.ok && (isBrowse || isSearch)) {
+      const json = buf.toString('utf8');
+      if (/"startInlinePlaybackCommand"\s*:/.test(json)) {
+        try {
+          const rewritten = constrainInlinePreviews(json, playlistRequest);
+          if (rewritten !== null) {
+            buf = Buffer.from(rewritten, 'utf8');
+            res.removeHeader('etag');
+          }
+        } catch {
+          // Preserve the upstream response if it is not ordinary JSON.
+        }
+      }
+    }
     res.setHeader('Content-Length', String(buf.length));
     res.end(buf);
   } catch (err) {
